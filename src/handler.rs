@@ -1,8 +1,9 @@
 use axum::body::Body;             // 流式响应体
-use axum::extract::{Json, Path as AxumPath, State}; // Path 提取器用别名，避开 std::path::Path
+use axum::extract::{Json, Path as AxumPath, Query, State}; // Path 提取器用别名，避开 std::path::Path
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE}; // 下载响应头
 use axum::http::{HeaderValue, StatusCode}; // HeaderValue 构造响应头；StatusCode 是状态码
 use axum::response::{IntoResponse, Response}; // 把元组 / Json 转成统一 Response
+use chrono::{DateTime, Local};    // 把文件时间格式化为本地可读字符串
 use serde::Deserialize;           // 请求体反序列化派生宏
 use serde_json::json;             // 快速构造 JSON 值
 use std::fs;                      // 同步文件读写
@@ -15,6 +16,7 @@ use utoipa::ToSchema;             // 从结构体生成 OpenAPI schema
 
 use crate::download;              // 文件名校验与候选收集模块
 use crate::parser;                // 文档解析与最小改动写入模块
+use crate::report;                // 报告头部信息解析模块
 use crate::state::AppState;       // 共享状态类型
 
 /// 单字段请求体：{ "name": "DataName", "value": "TT26071311A002" }
@@ -37,6 +39,13 @@ pub struct CheckRequest {         // 对应 POST /api/download/check
     #[serde(rename = "type", default)] // type 是 Rust 关键字，且允许省略
     pub file_type: Option<String>, // 可选扩展名；必须是配置 extensions 的子集
 }                                 // 结构体结束
+
+/// 报告信息查询参数：GET /get_info/{task_no}?type=txt
+#[derive(Debug, Deserialize, ToSchema)] // 可打印；从查询串反序列化；生成 OpenAPI schema
+pub struct InfoQuery {                // 对应可选的 ?type= 参数
+    #[serde(rename = "type", default)] // type 是 Rust 关键字；允许省略
+    pub file_type: Option<String>,    // 可选扩展名过滤，如 txt / xlsx
+}
 
 /// GET /api/config —— 读取当前文档解析结果
 #[utoipa::path(
@@ -350,6 +359,202 @@ pub async fn check_download(                             // check handler
         "files": files,                                 // 文件名数组，永远是数组
     })).into_response()                                 // 200 + JSON
 }                                                       // check_download 结束
+
+/// GET /api/download/latest —— 查询最新生成的一个可下载文件，供 watchdog 轮询。
+/// 返回文件名、从文件名末段提取的 task_no、创建/修改时间，用于对比判断任务是否完成。
+#[utoipa::path(
+    get,
+    path = "/api/download/latest",
+    tag = "download",
+    params(
+        ("type" = Option<String>, Query, description = "可选的扩展名过滤，如 txt / xlsx")
+    ),
+    responses(
+        (status = 200, description = "查询成功，结果见 file"),
+        (status = 400, description = "type 不在允许列表"),
+        (status = 404, description = "接口未启用或没有可下载文件"),
+        (status = 500, description = "扫描目录失败")
+    )
+)]
+pub async fn get_latest(                                // 最新文件查询 handler
+    State(state): State<AppState>,                      // 注入共享状态
+    Query(query): Query<InfoQuery>,                     // 复用 ?type= 查询参数结构
+) -> Response {                                          // 返回统一 Response
+    let Some(dl) = state.config.download.as_ref().filter(|d| d.enabled) else { // 下载未启用兜底
+        return not_found("下载接口未启用");              // 404
+    };                                                  // let-else 结束
+    let Some(latest_cfg) = dl.latest.as_ref().filter(|l| l.enabled) else { // latest 未启用兜底
+        return not_found("最新文件查询接口未启用");      // 404
+    };                                                  // let-else 结束
+
+    // type 必须是配置白名单的子集。
+    if let Some(t) = &query.file_type {                  // 请求带了 type
+        let t_lower = t.trim().to_ascii_lowercase();    // 统一小写
+        let allowed = dl.extensions.iter().any(|e| e.eq_ignore_ascii_case(&t_lower)); // 查白名单
+        if !allowed {                                   // 不在白名单
+            return bad_request(&format!("type 不在允许列表中: {t}")); // 400
+        }                                               // if 结束
+    }                                                   // if let 结束
+
+    let type_filter = query.file_type.as_deref()        // 比较用的小写类型
+        .map(|t| t.trim().to_ascii_lowercase());        // Option<&str> -> Option<String>
+
+    let latest = match download::find_latest(dl, &latest_cfg.time_source, type_filter.as_deref()) { // 查询最新文件
+        Ok(v) => v,                                     // 成功
+        Err(e) => return server_error(&e),              // 扫描失败转 500
+    };                                                  // match 结束
+
+    let Some(file) = latest else {                      // 没有文件
+        return not_found("没有可下载的文件");            // 404
+    };                                                  // let-else 结束
+
+    // 把 SystemTime 格式化为本地可读字符串 "%Y-%m-%d %H:%M:%S"。
+    let created_str = file.created                      // 创建时间
+        .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string()) // 格式化
+        .unwrap_or_default();                           // 不支持时为空串
+    let modified_str = file.modified                    // 修改时间
+        .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string()) // 格式化
+        .unwrap_or_default();                           // 不支持时为空串
+
+    tracing::info!(                                     // 业务日志
+        action = "download.latest",                      // 事件名
+        task_no = %file.task_no,                         // 提取的任务号
+        file = %file.name,                               // 文件名
+        time_source = %file.time_source,                 // 实际排序来源
+        "查询到最新文件"                                  // 正文
+    );                                                  // 宏结束
+
+    Json(json!({                                        // 成功响应
+        "ok": true,                                     // 业务成功标志
+        "file": {                                       // 文件信息对象
+            "name": file.name,                          // 文件名
+            "task_no": file.task_no,                    // 任务号
+            "created": created_str,                     // 创建时间（本地可读）
+            "modified": modified_str,                   // 修改时间（本地可读）
+            "time_source": file.time_source,            // 实际排序来源
+            "size": file.size,                          // 文件大小
+            "type": file.ext,                           // 扩展名
+        },                                              // 对象结束
+    })).into_response()                                 // 200 + JSON
+}                                                       // get_latest 结束
+
+/// GET /get_info/{task_no} —— 读取报告头部信息，不返回缺陷明细。
+/// 复用 download::find_candidates 定位文件；0 个候选 404，1 个解析头部，多个 409。
+#[utoipa::path(
+    get,
+    path = "/get_info/{task_no}",
+    tag = "report",
+    params(
+        ("task_no" = String, Path, description = "文件名末段编号，单段"),
+        ("type" = Option<String>, Query, description = "可选的扩展名过滤，如 txt / xlsx")
+    ),
+    responses(
+        (status = 200, description = "解析成功，结果见 info"),
+        (status = 400, description = "参数非法或类型不在允许列表"),
+        (status = 404, description = "未找到匹配文件或接口未启用"),
+        (status = 409, description = "匹配到多个文件"),
+        (status = 500, description = "解析报告失败")
+    )
+)]
+pub async fn get_info(                                  // 报告信息 handler
+    State(state): State<AppState>,                      // 注入共享状态
+    AxumPath(task_no): AxumPath<String>,                // 单段编号，由 axum 先切分
+    Query(query): Query<InfoQuery>,                     // 可选的 ?type= 查询参数
+) -> Response {                                          // 返回统一 Response
+    let Some(rp) = state.config.report.as_ref().filter(|r| r.enabled) else { // 未启用时兜底
+        return not_found("报告信息接口未启用");          // 404
+    };                                                  // let-else 结束
+
+    if let Err(e) = download::validate_requested_name(&task_no) { // 文件名合法性
+        return bad_request(&format!("task_no 非法: {e}")); // 400
+    }                                                   // if 结束
+
+    // type 必须是 report.extensions 的子集，避免绕过扩展名限制。
+    if let Some(t) = &query.file_type {                  // 请求带了 type
+        let t_lower = t.trim().to_ascii_lowercase();    // 统一小写
+        let allowed = rp.extensions.iter().any(|e| e.eq_ignore_ascii_case(&t_lower)); // 查白名单
+        if !allowed {                                   // 不在白名单
+            return bad_request(&format!("type 不在允许列表中: {t}")); // 400
+        }                                               // if 结束
+    }                                                   // if let 结束
+
+    // 复用下载配置定位文件；报告接口与下载共用同一批目录和匹配规则。
+    let Some(dl) = state.config.download.as_ref().filter(|d| d.enabled) else { // 下载未启用时兜底
+        return not_found("文件定位未启用，请先启用 [download]"); // 404
+    };                                                  // let-else 结束
+
+    let type_filter = query.file_type.as_deref()        // 比较用的小写类型
+        .map(|t| t.trim().to_ascii_lowercase());        // Option<&str> -> Option<String>
+    let candidates = match download::find_candidates(dl, &task_no, type_filter.as_deref()) { // 复用候选收集
+        Ok(v) => v,                                     // 成功
+        Err(e) => return server_error(&e),              // 目录不可读转 500
+    };                                                  // match 结束
+
+    // 再按 report.extensions 过滤一次，确保只解析配置允许的类型。
+    let candidates: Vec<_> = candidates                 // 消费候选列表
+        .into_iter()                                    // 转成迭代器
+        .filter(|p| {                                   // 逐个过滤
+            let ext = p.extension()                     // 取扩展名
+                .and_then(|s| s.to_str())               // 转 &str
+                .unwrap_or("")                          // 兜底空串
+                .to_ascii_lowercase();                  // 统一小写
+            rp.extensions.iter().any(|e| e == &ext)     // 必须在 report 白名单里
+        })                                              // filter 结束
+        .collect();                                     // 收集过滤结果
+
+    match candidates.len() {                            // 三态判定
+        0 => {                                          // 没有候选
+            tracing::info!(action = "report.miss", task_no = %task_no, "未找到匹配文件"); // 留痕
+            not_found(&format!("未找到匹配文件: {task_no}")) // 404
+        }                                               // 分支结束
+        1 => {                                          // 唯一候选
+            let path = &candidates[0];                  // 借用候选路径
+            match report::extract_info(rp, path) {      // 解析头部
+                Ok(info) => {                           // 解析成功
+                    tracing::info!(                     // 业务日志
+                        action = "report.ok",            // 事件名
+                        task_no = %task_no,              // 请求编号
+                        file = %path.display(),          // 实际文件
+                        "报告信息解析成功"                // 正文
+                    );                                  // 宏结束
+                    Json(json!({                        // 成功响应
+                        "ok": true,                     // 业务成功标志
+                        "file": path                    // 文件名
+                            .file_name()                // 取文件名
+                            .and_then(|s| s.to_str())   // 转 &str
+                            .unwrap_or("")              // 兜底
+                            .to_string(),               // 转 String
+                        "info": info,                   // 解析出的头部信息
+                    })).into_response()                 // 200 + JSON
+                }                                       // Ok 分支结束
+                Err(e) => server_error(&format!("解析报告失败: {e}")), // 解析失败转 500
+            }                                           // match 结束
+        }                                               // 分支结束
+        _ => {                                          // 多个候选
+            let list: Vec<String> = candidates.iter()   // 遍历候选
+                .map(|p| p                              // 每个路径
+                    .file_name()                        // 取文件名
+                    .and_then(|s| s.to_str())           // 转 &str
+                    .unwrap_or("")                      // 兜底空串
+                    .to_string())                       // 转 String
+                .collect();                             // 收集成列表
+            tracing::warn!(                             // 歧义留痕
+                action = "report.ambiguous",             // 事件名
+                task_no = %task_no,                      // 请求编号
+                candidates = ?list,                      // 候选列表
+                "匹配到多个文件"                         // 正文
+            );                                          // 宏结束
+            (                                           // 元组响应
+                StatusCode::CONFLICT,                   // 409
+                Json(json!({                            // 错误体
+                    "ok": false,                        // 业务失败
+                    "error": "匹配到多个文件，请使用 ?type= 指定类型重试", // 提示
+                    "candidates": list,                 // 候选文件名，供客户端重试
+                })),                                    // Json 结束
+            ).into_response()                           // 转 Response
+        }                                               // 分支结束
+    }                                                   // match 结束
+}                                                       // get_info 结束
 
 /// 按扩展名给一个尽量准确的 Content-Type。
 fn mime_for(path: &Path) -> &'static str {              // 输入文件路径

@@ -1,6 +1,7 @@
 use crate::config::DownloadConfig; // 下载配置
 use std::fs;                       // 读目录与元数据
 use std::path::{Path, PathBuf};    // 路径类型
+use std::time::SystemTime;         // 文件时间戳类型
 
 /// 请求文件名不合法的原因
 #[derive(Debug)]                   // 便于日志打印
@@ -51,7 +52,7 @@ pub fn validate_requested_name(name: &str) -> Result<(), NameError> {
 }                                  // 函数结束
 
 /// 去掉最后一个点及其后的扩展名；没有点或以点开头时原样返回。
-fn strip_ext(name: &str) -> &str { // 输入文件名，输出主名切片
+pub fn strip_ext(name: &str) -> &str { // 输入文件名，输出主名切片
     match name.rfind('.') {        // 找最后一个点
         Some(i) if i > 0 => &name[..i], // 有扩展名，截掉
         _ => name,                 // 没有或不合法，原样
@@ -68,18 +69,13 @@ fn has_extension(name: &str) -> bool { // 输入请求名
     name.rfind('.').map(|i| i > 0).unwrap_or(false) // 点不在开头才算扩展名
 }                                  // 函数结束
 
-/// 收集所有命中文件；返回路径已 canonicalize，且都在某个 root 内。
-/// type_filter 为 Some 时只用该扩展名（check 接口用），None 时用配置的 extensions。
-/// 出错只表示目录不可读，不表示“没找到”。
-pub fn find_candidates(            // 候选收集主函数
+/// 收集所有“可下载”的文件：已应用扩展名白名单、大小上限、符号链接、子目录、越界保护。
+/// type_filter 为 Some 时只用该扩展名，None 时用配置的 extensions。
+/// 返回路径已 canonicalize、已排序去重。出错只表示目录不可读，不表示“没找到”。
+pub fn collect_files(              // 纯枚举主函数
     config: &DownloadConfig,       // 下载配置
-    requested: &str,               // 请求名
-    type_filter: Option<&str>,     // 可选扩展名过滤；GET 下载传 None
+    type_filter: Option<&str>,     // 可选扩展名过滤
 ) -> Result<Vec<PathBuf>, String> { // 成功返回候选路径，失败返回服务端错误文案
-    let wanted = compare_key(requested, config.case_insensitive); // 全名/末段的比较键
-    let wanted_stem = compare_key(strip_ext(requested), config.case_insensitive); // 主名比较键
-    let allow_stem_match = !has_extension(requested); // 只有请求不带扩展名才允许主名匹配
-
     // 生效的扩展名白名单：带 type 时只用它，否则用配置值；两种都统一小写。
     let ext_filter: Vec<String> = match type_filter { // 按是否带 type 分支
         Some(t) => vec![t.to_ascii_lowercase()],     // 只用请求指定的类型
@@ -91,11 +87,46 @@ pub fn find_candidates(            // 候选收集主函数
         let root_abs = Path::new(root) // 配置里已解析成绝对路径
             .canonicalize()          // 再规范化一次，确保前缀判断可靠
             .map_err(|e| format!("下载目录不可用: {}: {e}", root))?; // 失败转服务端错误
-        scan_dir(&root_abs, &root_abs, config, &ext_filter, &wanted, &wanted_stem, allow_stem_match, &mut out)?; // 扫描
+        scan_dir(&root_abs, &root_abs, config, &ext_filter, &mut out)?; // 扫描
     }                              // for 结束
 
-    out.sort();                    // 固定顺序，保证 409 的 candidates 稳定
+    out.sort();                    // 固定顺序，保证结果稳定
     out.dedup();                   // 多个 root 指向同一文件时去重
+    Ok(out)                        // 返回候选
+}                                  // 函数结束
+
+/// 收集所有命中 task_no 的文件；复用 collect_files 的枚举结果，再按末段匹配。
+pub fn find_candidates(            // 候选收集主函数
+    config: &DownloadConfig,       // 下载配置
+    requested: &str,               // 请求名
+    type_filter: Option<&str>,     // 可选扩展名过滤；GET 下载传 None
+) -> Result<Vec<PathBuf>, String> { // 成功返回候选路径，失败返回服务端错误文案
+    let files = collect_files(config, type_filter)?; // 先枚举所有可下载文件
+
+    let wanted = compare_key(requested, config.case_insensitive); // 全名/末段的比较键
+    let wanted_stem = compare_key(strip_ext(requested), config.case_insensitive); // 主名比较键
+    let allow_stem_match = !has_extension(requested); // 只有请求不带扩展名才允许主名匹配
+
+    let mut out = Vec::new();       // 收集命中候选
+    for path in files {            // 逐个文件匹配
+        let file_name = path       // 取文件名
+            .file_name()           // Option<&OsStr>
+            .and_then(|s| s.to_str()) // 非 UTF-8 则跳过
+            .unwrap_or("")         // 兜底空串
+            .to_string();          // 转 String
+
+        let last = file_name       // 取末段
+            .rsplit(config.separator.as_str()) // 按分隔符从右切
+            .next()                // 第一段就是末段
+            .unwrap_or(&file_name); // 理论上不会失败
+        let full_hit = compare_key(&file_name, config.case_insensitive) == wanted; // 规则 A
+        let last_hit = compare_key(last, config.case_insensitive) == wanted // 规则 B-1
+            || (allow_stem_match // 规则 B-2：仅请求不带扩展名时启用
+                && compare_key(strip_ext(last), config.case_insensitive) == wanted_stem); // 主名相等
+        if full_hit || last_hit {  // 任一规则命中
+            out.push(path);        // 加入候选
+        }                          // if 结束
+    }                              // for 结束
     Ok(out)                        // 返回候选
 }                                  // 函数结束
 
@@ -105,9 +136,6 @@ fn scan_dir(                       // 内部扫描函数
     root_abs: &Path,               // 允许的根目录，用于越界检查
     config: &DownloadConfig,       // 下载配置
     ext_filter: &[String],         // 生效的扩展名白名单（已小写）
-    wanted: &str,                  // 请求名比较键
-    wanted_stem: &str,             // 请求主名比较键
-    allow_stem_match: bool,        // 是否允许去扩展名匹配
     out: &mut Vec<PathBuf>,        // 候选收集器
 ) -> Result<(), String> {          // 成功或服务端错误
     let entries = fs::read_dir(dir) // 读目录项
@@ -128,7 +156,7 @@ fn scan_dir(                       // 内部扫描函数
                 if !child.starts_with(root_abs) { // 越界保护
                     continue;      // 跳过
                 }                  // if 结束
-                scan_dir(&child, root_abs, config, ext_filter, wanted, wanted_stem, allow_stem_match, out)?; // 递归
+                scan_dir(&child, root_abs, config, ext_filter, out)?; // 递归
             }                      // if 结束
             continue;              // 目录本身不是候选
         }                          // if 结束
@@ -152,18 +180,6 @@ fn scan_dir(                       // 内部扫描函数
             continue;              // 不进入候选
         }                          // if 结束
 
-        let last = file_name       // 取末段
-            .rsplit(config.separator.as_str()) // 按分隔符从右切
-            .next()                // 第一段就是末段
-            .unwrap_or(&file_name); // 理论上不会失败
-        let full_hit = compare_key(&file_name, config.case_insensitive) == wanted; // 规则 A
-        let last_hit = compare_key(last, config.case_insensitive) == wanted // 规则 B-1
-            || (allow_stem_match // 规则 B-2：仅请求不带扩展名时启用
-                && compare_key(strip_ext(last), config.case_insensitive) == wanted_stem); // 主名相等
-        if !full_hit && !last_hit { // 两条规则都没命中
-            continue;              // 跳过
-        }                          // if 结束
-
         let abs = path.canonicalize() // 命中后再规范化一次
             .map_err(|e| format!("解析候选文件失败: {}: {e}", path.display()))?; // 失败转错误
         if !abs.starts_with(root_abs) { // 最终越界检查
@@ -173,3 +189,98 @@ fn scan_dir(                       // 内部扫描函数
     }                              // for 结束
     Ok(())                         // 扫描完成
 }                                  // 函数结束
+
+/// 最新文件查询的结果：路径 + 可对比的时间信息 + 从文件名提取的 task_no。
+#[derive(Debug, Clone)]            // 便于打印与传递
+pub struct LatestFile {            // 一次查询的结果
+    pub name: String,              // 文件名（不含路径）
+    pub task_no: String,           // 末段提取的任务号（已去扩展名）
+    pub created: Option<SystemTime>, // 创建时间；部分平台不支持时为 None
+    pub modified: Option<SystemTime>, // 修改时间
+    pub time_source: String,       // 实际用于排序的时间来源：created | modified
+    pub size: u64,                 // 文件大小（字节）
+    pub ext: String,               // 扩展名（小写）
+}                                  // 结构体结束
+
+/// 查找“最新生成”的一个文件，供 watchdog 轮询判断任务是否完成。
+/// time_source 决定排序依据：created（推荐）或 modified；created 不可用时自动回退 modified。
+pub fn find_latest(                // 最新文件查询主函数
+    config: &DownloadConfig,       // 下载配置
+    time_source: &str,             // 排序依据：created | modified
+    type_filter: Option<&str>,     // 可选扩展名过滤
+) -> Result<Option<LatestFile>, String> { // 返回最新文件，或 None（无文件）
+    let files = collect_files(config, type_filter)?; // 先枚举所有可下载文件
+    if files.is_empty() {          // 没有任何候选
+        return Ok(None);           // 返回 None，不报错
+    }                              // if 结束
+
+    let mut best: Option<(SystemTime, LatestFile)> = None; // 记录当前最优：(排序时间, 文件信息)
+
+    for path in files {            // 逐个文件比较
+        let meta = fs::metadata(&path) // 读文件元数据（跟随链接，路径已安全）
+            .map_err(|e| format!("读取文件元数据失败: {}: {e}", path.display()))?; // 失败转错误
+        let created = meta.created().ok(); // 创建时间；不支持时为 None
+        let modified = meta.modified().ok(); // 修改时间；不支持时为 None
+
+        // 按配置的来源选排序时间；created 不可用时回退 modified。
+        let (sort_time, actual_source) = match time_source { // 按来源分支
+            "created" => match created { // 优先创建时间
+                Some(t) => (t, "created"), // 用创建时间
+                None => match modified {   // 创建时间不可用，回退修改时间
+                    Some(t) => (t, "modified"), // 用修改时间
+                    None => continue,          // 两种时间都读不到，跳过该文件
+                },                            // match 结束
+            },                                // 分支结束
+            _ => match modified {              // modified 模式
+                Some(t) => (t, "modified"),    // 用修改时间
+                None => continue,              // 读不到则跳过
+            },                                 // match 结束
+        };                                     // match 结束
+
+        let name = path                // 取文件名
+            .file_name()               // Option<&OsStr>
+            .and_then(|s| s.to_str())  // 非 UTF-8 则跳过
+            .unwrap_or("")             // 兜底空串
+            .to_string();              // 转 String
+        let last = name                // 从文件名提取任务号
+            .rsplit(config.separator.as_str()) // 按分隔符从右切
+            .next()                    // 第一段就是末段
+            .unwrap_or(&name);         // 理论上不会失败
+        let task_no = strip_ext(last).to_string(); // 去掉扩展名，得到纯任务号
+        let ext = Path::new(&name)     // 取扩展名
+            .extension()               // Option<&OsStr>
+            .and_then(|s| s.to_str())  // 非 UTF-8 则空
+            .unwrap_or("")             // 兜底
+            .to_ascii_lowercase();     // 统一小写
+
+        let file = LatestFile {        // 组装结果
+            name,                      // 文件名
+            task_no,                   // 任务号
+            created,                   // 创建时间
+            modified,                  // 修改时间
+            time_source: actual_source.to_string(), // 实际排序来源
+            size: meta.len(),          // 文件大小
+            ext,                       // 扩展名
+        };                             // 结构体结束
+
+        // 比较：时间更新则替换；时间相同按文件名降序，保证结果稳定。
+        let better = match &best {     // 与当前最优比较
+            None => true,              // 还没有最优，直接选它
+            Some((best_time, best_file)) => { // 已有最优
+                if sort_time > *best_time { // 时间更新
+                    true               // 替换
+                } else if sort_time == *best_time { // 时间相同
+                    file.name > best_file.name // 文件名大的胜出（稳定）
+                } else {               // 时间更旧
+                    false              // 不替换
+                }                      // if / else 结束
+            }                          // 分支结束
+        };                             // match 结束
+
+        if better {                    // 当前文件更优
+            best = Some((sort_time, file)); // 更新最优
+        }                              // if 结束
+    }                                  // for 结束
+
+    Ok(best.map(|(_, file)| file))     // 返回最优文件（可能仍是 None）
+}                                      // 函数结束

@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-一个跑在内网的小 HTTP 服务，做两件事：**按请求改写纯文本配置文件里的字段值**，以及**按文件名从指定目录下载文件**。不需要数据库，目标机器不用装 Python / JVM / Rust。
+一个跑在内网的小 HTTP 服务，做三件事：**按请求改写纯文本配置文件里的字段值**、**按文件名从指定目录下载文件**、**读取报告头部信息并查询最新生成的文件**。不需要数据库，目标机器不用装 Python / JVM / Rust。
 
 ![rust](https://img.shields.io/badge/rust-1.85%2B-orange)
 ![axum](https://img.shields.io/badge/axum-0.8-blue)
@@ -19,9 +19,12 @@
 - 写入前自动生成 `.bak` 备份；写临时文件再原子替换，不会留下半截文件
 - 下载文件：`GET /download/{name}`，只给编号也能找到带时间戳前缀的文件
 - 先查再下：`POST /api/download/check`，返回是否存在、数量和文件名列表
+- 查最新文件：`GET /api/download/latest`，返回最新文件的任务号、创建/修改时间，供 watchdog 轮询
+- 读报告头部：`GET /get_info/{task_no}?type=txt|xlsx`，只解析头部摘要，不返回缺陷明细
+- 报告字段映射、分隔符、类型全在 `config.toml` 里配，白名单语义（未配置的不输出）
 - 下载目录、允许的文件类型、大小上限都在 `config.toml` 里配
 - 启动期校验：配置写错立刻退出，不会带病运行
-- 内置 Swagger UI：浏览器打开 `/docs/` 就能看到五个接口的文档，离线可用
+- 内置 Swagger UI：浏览器打开 `/docs/` 就能看到七个接口的文档，离线可用
 
 ## 工作原理
 
@@ -34,6 +37,8 @@ flowchart TD
     B -->|/api/config/batch-update| D
     B -->|/download/name| E[下载文件]
     B -->|/api/download/check| F[查询是否存在]
+    B -->|/api/download/latest| Q[查最新文件]
+    B -->|/get_info/task_no| R[读报告头部]
 
     C --> G[读写锁]
     D --> G
@@ -43,17 +48,25 @@ flowchart TD
     K[(downloads 目录)] --> J[扫描候选文件]
     E --> J
     F --> J
+    Q --> J
     J --> L[两级精确匹配<br/>全名 → 末段]
     L --> M{候选数}
     M -->|0| N[404]
     M -->|1| O[文件流下载]
     M -->|多个| P[409 + 候选列表]
 
+    Q --> T[按创建/修改时间排序<br/>取最新一个]
+    T --> U[返回 task_no + 时间]
+    R --> V[按配置解析头部<br/>白名单字段映射]
+    V --> W[返回 info JSON]
+
     S[(config.toml)] -.-> G
     S -.-> J
+    S -.-> T
+    S -.-> V
 ```
 
-两条主线：配置改写经过读写锁、白名单和原子替换；下载走目录扫描和两级精确匹配。`config.toml` 同时决定能改哪些字段、从哪些目录下载、允许哪些类型。
+三条主线：配置改写经过读写锁、白名单和原子替换；下载走目录扫描和两级精确匹配；报告接口读头部或查最新文件。`config.toml` 同时决定能改哪些字段、从哪些目录下载、允许哪些类型、报告怎么解析。
 
 另外有一个独立的 Swagger UI 路由 `/docs/`，它读取服务自己生成的 OpenAPI JSON（`/openapi.json`），不参与上面两条业务主线。
 
@@ -143,6 +156,38 @@ case_insensitive = true
 max_file_size = 104857600
 allow_subdirs = false
 follow_symlinks = false
+
+# 最新文件查询（watchdog 轮询用）
+[download.latest]
+enabled = true
+time_source = "created"      # created | modified
+
+# 报告头部信息解析
+[report]
+enabled = true
+scan_lines = 7               # 只读头部前 N 行
+encoding = "gbk"             # txt 编码：utf-8 / gbk / gb18030 / shift_jis
+extensions = ["txt", "xlsx"]
+
+[report.syntax]
+prefixes = ["*"]
+pairSeparators = [":", "："]
+fieldSeparator = "  "
+subMarker = "-"
+subItemSeparator = " "
+subPairSeparator = ":"
+subKeyStrip = ["-"]
+
+[report.fields]
+lotNo = { source = "Lot No.", type = "string" }
+thickness = { source = "厚度", type = "int" }
+length = { source = "长度", type = "float" }
+typeCounts = { source = "Type 缺陷数量", type = "int", keyType = "int" }
+thresholdTop = { source = "Threshold / 上表面", type = "int", children = {
+    "明缺陷阈值" = { target = "brightThreshold" },
+    "原版阈值" = { target = "originalThreshold" },
+} }
+# ……其余字段见项目里的 config.toml
 ```
 
 ### 服务与文件
@@ -171,6 +216,54 @@ follow_symlinks = false
 | `max_file_size` | 单文件字节上限，超过就跳过；`0` 表示不限 |
 | `allow_subdirs` | `false` 只扫目录顶层，`true` 递归子目录 |
 | `follow_symlinks` | 保持 `false`，避免通过链接读到目录外的文件 |
+
+### 最新文件查询设置
+
+| 配置项 | 说明 |
+|---|---|
+| `download.latest.enabled` | `false` 时不注册 `/api/download/latest` |
+| `download.latest.time_source` | 排序依据：`created`（文件创建时间，推荐）或 `modified`（修改时间）；创建时间读不到时自动回退到修改时间 |
+
+### 报告头部解析设置
+
+| 配置项 | 说明 |
+|---|---|
+| `report.enabled` | `false` 时不注册 `/get_info/{task_no}` |
+| `report.scan_lines` | 只读文件头部前 N 行，不扫全文；默认 `7` |
+| `report.encoding` | txt 文件编码，支持 `utf-8` / `gbk` / `gb18030` / `shift_jis`；默认 `utf-8`，本项目样例是 GBK |
+| `report.extensions` | 允许解析的扩展名，如 `["txt", "xlsx"]` |
+| `report.syntax.prefixes` | 字段起始标记，如 `["*"]`；行内每个标记开始一个新字段 |
+| `report.syntax.pairSeparators` | 键值分隔符，可配多个，如 `[":", "："]` |
+| `report.syntax.fieldSeparator` | 二级项之间的分隔；纯空格字符串表示“连续 N 个及以上空格” |
+| `report.syntax.subMarker` | 一级/二级分界，如 `"-"` |
+| `report.syntax.subItemSeparator` | 二级项内部再切分 |
+| `report.syntax.subPairSeparator` | 二级键值分隔符 |
+| `report.syntax.subKeyStrip` | 剥噪声前缀，如 `["-"]` 用于把 `-1:0156` 处理成键 `1` |
+
+`[report.fields]` 是字段映射表：**键是输出字段名，`source` 是文件里识别到的原始键名，`type` 是值类型**（只有 `string` / `int` / `float` / `bool` 四种）。没列进表的字段一律不输出，是白名单语义。
+
+二级字段有四种写法，互斥：
+
+```toml
+# 1. 一级单值
+thickness = { source = "厚度", type = "int" }
+
+# 2. 二级数字键：keyType 保留 "1"、"2" 这样的键
+defectType = { source = "Defect Type", type = "string", keyType = "int" }
+
+# 3. 二级命名键：children 把中文键映射成输出键
+thresholdTop = { source = "Threshold / 上表面", type = "int", children = {
+    "明缺陷阈值" = { target = "brightThreshold" },
+    LRC = { target = "lrc" },
+} }
+
+# 4. children 里每项可带独立 type，不写则沿用外层 type
+thresholdWithString = { source = "某字段", type = "int", children = {
+    "名称" = { target = "name", type = "string" },
+} }
+```
+
+`keyType` 和 `children` 不能同时配置。`keyType` 可选 `int` / `string` / `float`（`float` 实际很少用），它描述的是**二级键的形态**，不是值的类型。
 
 ### 浏览器跨域（一般不用改）
 
@@ -277,6 +370,56 @@ curl -X POST http://127.0.0.1:18981/api/download/check \
 
 `type` 可省略；省略时返回所有类型。`files` 永远是数组，`count` 永远是数字；没找到是 `{"exist":false,"count":0,"files":[]}`，状态码仍是 200。`type` 必须是 `extensions` 里配过的类型，否则 400。
 
+### 查最新生成的文件
+
+```bash
+curl "http://127.0.0.1:18981/api/download/latest?type=xlsx"
+```
+
+```json
+{
+  "ok": true,
+  "file": {
+    "name": "20250824_111959_0824-001.xlsx",
+    "task_no": "0824-001",
+    "created": "2026-11-24 11:54:57",
+    "modified": "2026-11-24 11:44:48",
+    "time_source": "created",
+    "size": 540015,
+    "type": "xlsx"
+  }
+}
+```
+
+`task_no` 是从文件名末段提取出来的任务号（按 `separator` 切分并去掉扩展名），`created` / `modified` 是本地时间字符串。**典型用法**：watchdog 定时 GET 这个接口，把 `task_no + created + modified` 和上一次结果对比，任一变化就说明有新文件生成，可以触发后续节点（例如通知 MES）。同一任务重跑时 `task_no` 不变但时间会变，所以三个值一起对比才稳妥。
+
+`type` 可省略；省略时在所有允许的扩展名里找最新的。没有可下载文件时返回 404。
+
+### 读报告头部信息
+
+```bash
+curl "http://127.0.0.1:18981/get_info/A03A35D26110605S2?type=txt"
+```
+
+```json
+{
+  "ok": true,
+  "file": "20261106_150917_A03A35D26110605S2.txt",
+  "info": {
+    "lotNo": "A03A35D26110605S2",
+    "equipment": "CNSH",
+    "thickness": 13,
+    "length": 15515.0,
+    "totalDefects": 33350,
+    "typeCounts": { "1": 156, "2": 399, "3": 2564 },
+    "defectType": { "1": "针孔", "2": "压坑", "3": "折皱" },
+    "thresholdTop": { "brightThreshold": 20, "originalThreshold": 18 }
+  }
+}
+```
+
+只返回报告头部摘要，不返回缺陷明细。`task_no` 的匹配规则和下载接口一致（全名或末段精确匹配）。`info` 里的字段名和二级结构完全由 `[report.fields]` 配置决定：未配置的字段不出现，类型按 `type` 转换，`int` 遇到小数会报错，`float` 会自动剥掉 `[m]`、`[mm]` 这类单位。多个文件同时命中时返回 409 并列出候选，用 `?type=` 指定类型即可。
+
 ### PowerShell 写法
 
 ```powershell
@@ -288,7 +431,7 @@ Invoke-WebRequest -Uri http://127.0.0.1:18981/download/AS9283331.xlsx -OutFile A
 
 ### 接口文档（Swagger UI）
 
-浏览器打开 `http://127.0.0.1:18981/docs/`，可以看到全部五个接口的请求体、参数和响应说明，也能在页面上直接发起请求。地址末尾的 `/` 不要省。
+浏览器打开 `http://127.0.0.1:18981/docs/`，可以看到全部七个接口的请求体、参数和响应说明，也能在页面上直接发起请求。地址末尾的 `/` 不要省。
 
 机器可读的 OpenAPI JSON 在 `http://127.0.0.1:18981/openapi.json`。
 
@@ -299,9 +442,9 @@ Invoke-WebRequest -Uri http://127.0.0.1:18981/download/AS9283331.xlsx -OutFile A
 | 状态码 | 含义 |
 |---|---|
 | 400 | 参数不合法：字段不在白名单、值为空或含换行、`type` 不在允许列表 |
-| 404 | 下载没找到匹配文件 |
-| 409 | 下载匹配到多个文件，按返回的候选全名重试 |
-| 500 | 读写文件失败，或目录不可访问 |
+| 404 | 下载没找到匹配文件、没有可下载文件、接口未启用 |
+| 409 | 匹配到多个文件，用 `?type=` 指定类型或按返回的候选全名重试 |
+| 500 | 读写文件失败、目录不可访问、报告头部解析失败（如类型配置错误或文件损坏） |
 
 ## 打包与分发
 
@@ -365,8 +508,13 @@ New-NetFirewallRule -DisplayName "config-api-18981" `
 | 局域网访问不到 | 检查 `host` 是否写成内网 IP、防火墙是否放行 |
 | 下载返回 404 | 检查类型是否在 `extensions` 里、文件名末段是否匹配 |
 | 下载返回 409 | 候选不唯一；用响应里列出的完整文件名重试 |
+| `/api/download/latest` 404 | 检查 `[download.latest].enabled`、目录里是否有允许类型的文件 |
+| `/get_info/...` 404 | 检查 `[report].enabled`、`report.extensions`、文件名末段是否匹配 |
+| `/get_info/...` 500 提示不是合法整数 | `type = "int"` 的字段读到了小数或空值；把该字段改成 `float` 或检查报告格式 |
+| `/get_info/...` 返回字段不全 | 白名单语义：没写进 `[report.fields]` 的字段不输出 |
+| `/get_info/...` 提示编码错误 | 检查 `report.encoding` 是否和实际文件一致（样例 txt 是 `gbk`） |
 | 写文件报 `os error 32` | 文件被记事本或同步盘占用，关掉占用程序 |
-| 中文乱码 | 目标文件是 GBK；另存为 UTF-8 |
+| 中文乱码 | 被改写的目标文件是 GBK；另存为 UTF-8。报告 txt 则设置 `report.encoding = "gbk"` |
 | 浏览器提示 CORS | 把前端页面地址写进 `[cors].allowed_origins` |
 | 打开 `/docs/` 是 404 | 地址末尾必须带 `/`；确认用的是包含 Swagger UI 的新版本程序 |
 

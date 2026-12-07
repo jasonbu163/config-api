@@ -39,6 +39,13 @@ cd D:\config-api
 curl http://127.0.0.1:18981/api/config
 ```
 
+如果启用了报告相关接口，再验证最新文件查询和报告头部读取：
+
+```powershell
+curl "http://127.0.0.1:18981/api/download/latest?type=xlsx"
+curl "http://127.0.0.1:18981/get_info/0824-001?type=xlsx"
+```
+
 当前 `config.toml` 是 `host = "0.0.0.0"`，局域网其他机器可访问，记得防火墙放行 TCP `18981`。只给本机用就改回 `127.0.0.1`。
 
 ## 4. 最容易踩的坑：VC++ 运行库
@@ -78,6 +85,7 @@ cargo build --release --target x86_64-pc-windows-msvc
 |---|---|
 | 提示 `base_dir` 不存在 | 路径写错，Windows 反斜杠要双写：`C:\\SmartView\\config` |
 | 提示 `download.roots` 不存在 | 下载目录没建 |
+| 提示 `report.fields` 或 `report.syntax.*` 相关错误 | `[report]` 段配置有错；对照 README 的配置详解检查键名 |
 | `Address already in use` | 端口被占用，改 `server.port` |
 | 双击闪退 | 多半是缺 VC++ 运行库，见第 4 节 |
 | 局域网访问不到 | `host` 不是内网 IP / `0.0.0.0`，或防火墙没放行 |

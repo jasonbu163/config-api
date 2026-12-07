@@ -28,3 +28,68 @@ case_insensitive = true
 max_file_size = 104857600                   # 100 MiB
 allow_subdirs = false
 follow_symlinks = false
+
+# 最新文件查询：GET /api/download/latest?type=txt|xlsx
+# 供 watchdog 定时轮询，对比 task_no 与 created/modified 判断任务是否完成。
+[download.latest]
+enabled = true
+time_source = "created"                     # 排序依据：created（推荐）| modified
+
+# 报告头部信息接口：GET /get_info/{task_no}?type=txt|xlsx
+# 只解析文件头部若干行，不返回缺陷明细；字段映射全部在下面配置，白名单语义（未配置的不输出）。
+[report]
+enabled = true
+scan_lines = 7                              # 只读文件头部前 7 行
+encoding = "gbk"                            # txt 文件编码（utf-8 / gbk / gb18030 / shift_jis）
+extensions = ["txt", "xlsx"]                # 允许解析的扩展名
+
+# 分隔符规则：所有解析符号都在这里自定义
+[report.syntax]
+prefixes = ["*"]                            # 字段起始标记（行内每个标记开始一个新字段）
+pairSeparators = [":", "："]                # 键值分隔符，支持中英文冒号
+fieldSeparator = "  "                       # 二级项之间的分隔（连续 2 个及以上空格）
+subMarker = "-"                             # 一级/二级分界，如 "Defect Type - 1:针孔"
+subItemSeparator = " "                      # 二级项内部再切分（单空格）
+subPairSeparator = ":"                      # 二级键值分隔符
+subKeyStrip = ["-"]                         # 剥噪声前缀，处理 "-1:0156" 这种
+
+# 字段映射表：key = 输出字段名，source = 文件里识别到的键名，type = 值类型
+# 值类型只有 string / int / float / bool 四种；二级键用 keyType 或 children（二者互斥）
+[report.fields]
+lotNo           = { source = "Lot No.",                type = "string" }
+equipment       = { source = "设备名称",                type = "string" }
+spec            = { source = "规格",                    type = "string" }
+operator        = { source = "作业者",                  type = "string" }
+thickness       = { source = "厚度",                    type = "int" }
+workTime        = { source = "工作时间",                type = "string" }
+length          = { source = "长度",                    type = "float" }
+totalDefects    = { source = "缺陷总数量",              type = "int" }
+width           = { source = "Width",                   type = "int" }
+leftOffset      = { source = "Left Offset",             type = "int" }
+rightOffset     = { source = "Right Offset",            type = "int" }
+lane            = { source = "Lane",                    type = "int" }
+minDefectDark   = { source = "Min Defect Size(Dark)",   type = "float" }
+minDefectBright = { source = "Min Defect Size(Bright)", type = "float" }
+
+# 二级数字键：keyType 保留数字键为 "1","2"...
+defectType = { source = "Defect Type",   type = "string", keyType = "int" }
+typeCounts = { source = "Type 缺陷数量", type = "int",    keyType = "int" }
+
+# 二级命名键：children 把中文键映射成输出键；每项可带独立 type（不写则沿用外层 type）
+thresholdTop = { source = "Threshold / 上表面", type = "int", children = {
+    "明缺陷阈值"   = { target = "brightThreshold" },
+    "原版阈值"     = { target = "originalThreshold" },
+    "平均变化阈值" = { target = "avgChangeThreshold" },
+    "明划痕阈值"   = { target = "scratchThreshold" },
+    LRC            = { target = "lrc" },
+} }
+thresholdBottom = { source = "Threshold / 下表面", type = "int", children = {
+    "明缺陷阈值"   = { target = "brightThreshold" },
+    "原版阈值"     = { target = "originalThreshold" },
+    "平均变化阈值" = { target = "avgChangeThreshold" },
+    "明划痕阈值"   = { target = "scratchThreshold" },
+    LRC            = { target = "lrc" },
+} }
+
+folder    = { source = "Folder",        type = "string" }
+imageType = { source = "IMG_FILE_TYPE", type = "string" }

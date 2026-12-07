@@ -28,7 +28,11 @@
 | 12 | CORS | 前端页面可跨域调用 | CORS 不是鉴权 |
 | 12.5 | Swagger UI | 浏览器打开 `/docs/` 看五个接口的文档 | 文档需随代码维护 |
 | 12.8 | 文件下载 + 存在性查询 | 短名下载文件，POST 查询是否存在及数量 | 每次请求都扫目录，且没有 Range |
+| 12.9 | 最新文件查询 | GET 拿到最新文件的任务号和时间，watchdog 可对比判断任务完成 | 只会给任务号，仍不返回内容 |
+| 12.10 | 报告头部解析 | GET 读报告摘要，字段映射全在配置里 | 只知道文件名，看不到报告内容 |
 | 13 | 收口到最终版本 | 对照完整指南 | 生产要确认网络边界 |
+
+> 阶段 12.9 / 12.10 是最终版本新增的两个接口，推导过程见文末对应章节。中间阶段的代码只用于学习，最终以「完整指南」为准。
 
 ---
 
@@ -1247,7 +1251,7 @@ CORS 只解决浏览器同源策略，**不是鉴权**。任何 curl / Postman �
 - `utoipa`：用宏从 Rust 代码生成 OpenAPI JSON。
 - `utoipa-swagger-ui`：把 Swagger UI 页面挂到 axum 路由上。
 
-这个阶段现在属于**最终版本**：五个接口都有注解，浏览器打开就能看到完整文档。
+这个阶段演示了 Swagger 的接法：当时的五个接口都有注解。最终版本又加了阶段 12.9 / 12.10 两个接口，共七个，接法完全一样。
 
 ### 加依赖
 
@@ -1848,7 +1852,7 @@ curl -X POST http://127.0.0.1:8080/api/download/check \
 10. 备份 + 临时文件 + 原子替换。
 11. JSON 日志 + 请求日志。
 12. CORS。
-13. Swagger UI / OpenAPI：五个接口自动生成文档，`vendored` 静态资源离线可用。
+13. Swagger UI / OpenAPI：接口自动生成文档，`vendored` 静态资源离线可用（最终版本共七个接口）。
 14. 文件下载与存在性查询：全名精确 + 末段精确两级匹配，多候选返回 409；check 接口复用同一套规则，带可选 `type` 过滤。
 
 接下来请把教程代码**整体替换成最终版本**：
@@ -1867,6 +1871,106 @@ curl -X POST http://127.0.0.1:8080/api/download/check \
   - 四平台 CI 与 Release 打包。
 
 从现在开始，**只维护最终文档里的版本**，不要再回头维护本教程中的中间代码。
+
+---
+
+## 阶段 12.9：查最新生成的文件
+
+### 目标
+
+前面的下载接口必须知道文件名。现在加一个不需要任何参数的接口，返回目录里**最新生成**的文件，供 watchdog 定时轮询判断任务是否完成。
+
+### 先重构：把枚举和匹配分开
+
+阶段 12.8 的 `scan_dir` 把“扫目录”和“按 name 匹配”写在一起，新接口只需要前者。把它拆开：
+
+- `collect_files(config, type_filter)`：只扫描并过滤（扩展名、大小、符号链接、子目录、越界），返回排序去重的路径
+- `find_candidates(...)`：先调 `collect_files`，再做全名/末段匹配，行为不变
+- `find_latest(config, time_source, type_filter)`：基于 `collect_files`，逐个读 `fs::metadata` 按时间排序，取最新一个
+
+### 加配置
+
+```toml
+[download.latest]
+enabled = true
+time_source = "created"    # created | modified
+```
+
+### 验证
+
+```bash
+curl "http://127.0.0.1:18981/api/download/latest?type=xlsx"
+```
+
+```json
+{"ok":true,"file":{"name":"20250824_111959_0824-001.xlsx","task_no":"0824-001","created":"2026-11-24 11:54:57","modified":"2026-11-24 11:44:48","time_source":"created","size":540015,"type":"xlsx"}}
+```
+
+`task_no` 是末段去扩展名，`created` / `modified` 是本地时间字符串。watchdog 把 `task_no + created + modified` 和上次对比，任一变化就触发下一节点。
+
+### 本阶段的遗留问题
+
+只知道文件名，看不到报告里的内容——下一阶段补上。
+
+---
+
+## 阶段 12.10：读报告头部
+
+### 目标
+
+加 `GET /get_info/{task_no}?type=txt`，只返回报告头部摘要，不返回缺陷明细。
+
+### 配置驱动是关键
+
+报告格式千差万别，字段名和分隔符不能写死在代码里。全部放进 `config.toml`：
+
+```toml
+[report]
+enabled = true
+scan_lines = 7
+encoding = "gbk"
+extensions = ["txt", "xlsx"]
+
+[report.syntax]
+prefixes = ["*"]
+pairSeparators = [":", "："]
+fieldSeparator = "  "
+subMarker = "-"
+subItemSeparator = " "
+subPairSeparator = ":"
+subKeyStrip = ["-"]
+
+[report.fields]
+lotNo = { source = "Lot No.", type = "string" }
+thickness = { source = "厚度", type = "int" }
+typeCounts = { source = "Type 缺陷数量", type = "int", keyType = "int" }
+thresholdTop = { source = "Threshold / 上表面", type = "int", children = {
+    "明缺陷阈值" = { target = "brightThreshold" },
+} }
+```
+
+- `source` 是文件里的原始键名，外层 key 是输出字段名
+- 类型只有 `string` / `int` / `float` / `bool`
+- 二级数字键用 `keyType`，二级命名键用 `children`，二者互斥
+- 没列进表的字段不输出（白名单）
+
+### 实现要点
+
+新建 `report.rs`：txt 用 `encoding_rs` 解码后按 `prefixes` 切字段；xlsx 用 `calamine` 读首列；按 `pairSeparators` 切键值、`subMarker` 切二级、`children` / `keyType` 处理二级键。handler 复用 `InfoQuery`（`?type=`），路由受 `report.enabled` 控制。
+
+### 验证
+
+```bash
+curl "http://127.0.0.1:18981/get_info/A03A35D26110605S2?type=txt"
+```
+
+```json
+{"ok":true,"file":"20261106_150917_A03A35D26110605S2.txt","info":{"lotNo":"A03A35D26110605S2","thickness":13,"typeCounts":{"1":156,"2":399},"thresholdTop":{"brightThreshold":20}}}
+```
+
+### 本阶段的遗留问题
+
+至此最终版本的七个接口都齐了。剩下的不是功能问题，而是生产问题：网络边界、日志落盘、时间同步——见「完整指南」第 9 章。
 
 ---
 

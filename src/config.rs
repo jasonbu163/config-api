@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Context, Result}; // anyhow! 造错；Context 给错误加上下文；Result 是 anyhow 的别名
 use serde::Deserialize;                // 提供 #[derive(Deserialize)]，让结构体能从 TOML 反序列化
+use std::collections::HashMap;         // 字段映射表：输出字段名 -> 字段配置
 use std::path::{Path, PathBuf};        // Path 是借用路径；PathBuf 是拥有所有权的路径
 
-/// 顶层配置结构：对应 config.toml 里的五个段
+/// 顶层配置结构：对应 config.toml 里的六个段
 #[derive(Debug, Clone, Deserialize)] // Debug 便于打印；Clone 便于 Arc 共享；Deserialize 用于解析 TOML
 #[serde(deny_unknown_fields)]        // 配置里写错键名直接启动失败，而不是被静默忽略
 pub struct AppConfig {               // 聚合所有配置，供服务全局只读使用
@@ -13,6 +14,8 @@ pub struct AppConfig {               // 聚合所有配置，供服务全局只�
     pub cors: CorsConfig,            // [cors] 浏览器跨域配置
     #[serde(default)]                // 老配置没有 [download] 段时视为 None，不启用下载
     pub download: Option<DownloadConfig>, // [download] 下载目录与匹配规则；None 表示不启用
+    #[serde(default)]                // 老配置没有 [report] 段时视为 None，不启用报告信息接口
+    pub report: Option<ReportConfig>, // [report] 报告头部解析规则；None 表示不启用
 }
 
 /// 服务监听配置
@@ -69,10 +72,104 @@ pub struct DownloadConfig {                  // 控制“从哪些目录、按�
     pub allow_subdirs: bool,                 // 是否递归子目录
     #[serde(default)]                        // 省略时拒绝符号链接
     pub follow_symlinks: bool,               // 是否跟随符号链接
+    #[serde(default)]                        // 老配置没有 [download.latest] 时视为 None
+    pub latest: Option<DownloadLatestConfig>, // [download.latest] 最新文件查询接口配置
+}
+
+/// 最新文件查询配置：供 watchdog 轮询判断任务是否完成。
+#[derive(Debug, Clone, Deserialize)]          // 可打印、可克隆、可反序列化
+#[serde(deny_unknown_fields)]                // 拼错键会启动失败
+pub struct DownloadLatestConfig {            // 对应 [download.latest] 段
+    #[serde(default)]                        // 省略 enabled 时视为 false，避免误开接口
+    pub enabled: bool,                       // 总开关；false 时不注册路由
+    #[serde(default = "default_time_source")] // 省略时默认用创建时间
+    pub time_source: String,                 // 排序依据：created | modified
 }
 
 fn default_separator() -> String { "_".to_string() } // serde 默认值工厂
 fn default_true() -> bool { true }                   // serde 默认值工厂
+fn default_time_source() -> String { "created".to_string() } // serde 默认值工厂
+
+/// 报告信息接口配置：控制头部解析规则与字段映射。
+#[derive(Debug, Clone, Deserialize)]          // 可打印、可克隆、可反序列化
+#[serde(deny_unknown_fields)]                // 拼错键会启动失败
+pub struct ReportConfig {                    // 对应 [report] 段
+    #[serde(default)]                        // 省略 enabled 时视为 false，避免误开接口
+    pub enabled: bool,                       // 总开关；false 时不注册路由
+    #[serde(default = "default_scan_lines")] // 省略时默认读前 7 行
+    pub scan_lines: usize,                   // 只读文件头部前 N 行，避免扫全文
+    #[serde(default = "default_encoding")]   // 省略时默认 UTF-8
+    pub encoding: String,                    // txt 文件编码；支持 utf-8/gbk/gb18030/shift_jis 等
+    #[serde(default)]                        // 省略时视为 []，由校验阶段要求非空
+    pub extensions: Vec<String>,             // 允许解析的扩展名；小写不带点
+    pub syntax: SyntaxConfig,                // 分隔符规则 [report.syntax]
+    pub fields: HashMap<String, FieldConfig>, // 字段映射表 [report.fields]，键是输出字段名
+}
+
+fn default_scan_lines() -> usize { 7 }        // serde 默认值工厂
+fn default_encoding() -> String { "utf-8".to_string() } // serde 默认值工厂
+
+/// 分隔符规则：所有头部解析符号都在这里自定义。
+#[derive(Debug, Clone, Deserialize)]          // 可打印、可克隆、可反序列化
+#[serde(rename_all = "camelCase")]            // TOML 用 camelCase 键名
+#[serde(deny_unknown_fields)]                // 拼错键会启动失败
+pub struct SyntaxConfig {                    // 对应 [report.syntax] 段
+    pub prefixes: Vec<String>,                // 字段起始标记，如 ["*"]
+    pub pair_separators: Vec<String>,         // 一级键值分隔符，如 [":", "："]
+    pub field_separator: String,              // 二级项之间的分隔（按连续 N 个及以上空格处理）
+    pub sub_marker: String,                   // 一级/二级分界，如 "-"
+    pub sub_item_separator: String,           // 二级项之间的分隔
+    pub sub_pair_separator: String,           // 二级键值分隔符
+    #[serde(default)]                         // 省略时视为 []，不剥任何前缀
+    pub sub_key_strip: Vec<String>,           // 剥噪声前缀，如 ["-"] 用于 "-1"
+}
+
+/// 单个字段的映射配置。
+#[derive(Debug, Clone, Deserialize)]          // 可打印、可克隆、可反序列化
+#[serde(rename_all = "camelCase")]            // TOML 用 camelCase 键名
+#[serde(deny_unknown_fields)]                // 拼错键会启动失败
+pub struct FieldConfig {                     // 对应 [report.fields.<输出名>]
+    pub source: String,                       // 源文件里识别到的键名
+    #[serde(rename = "type", default)]        // TOML 里键名是 type；可省略由校验阶段按需要求
+    pub value_type: Option<ValueType>,        // 值的类型 / 二级默认值
+    #[serde(default)]                         // 省略时 None
+    pub key_type: Option<KeyType>,            // 二级键的形态（数字键规范化）
+    #[serde(default)]                         // 省略时 None
+    pub children: Option<HashMap<String, ChildConfig>>, // 二级命名键映射：源子键 -> 子配置
+}
+
+/// 子字段配置：既支持只写重命名字符串，也支持带独立 type 的内联表。
+#[derive(Debug, Clone, Deserialize)]          // 可打印、可克隆、可反序列化
+#[serde(untagged)]                            // 不加标签：字符串 -> Rename，表 -> Detailed
+pub enum ChildConfig {                       // 对应 children 里的每一项
+    Rename(String),                           // 只重命名，值类型沿用外层 FieldConfig.value_type
+    Detailed {                                // 带独立配置的内联表
+        target: String,                       // 输出子键名
+        #[serde(rename = "type", default)]    // TOML 里键名是 type；可省略
+        value_type: Option<ValueType>,        // 独立值类型；None 时沿用外层
+    },
+}
+
+/// 值类型：只有 string / int / float / bool 四种基础类型。
+#[derive(Debug, Clone, Deserialize)]          // 可打印、可克隆、可反序列化
+#[serde(rename_all = "lowercase")]            // TOML 里用小写 string/int/float/bool
+pub enum ValueType {                         // 值的类型转换规则
+    String,                                   // 字符串，原样输出
+    Int,                                      // 整数（i64），遇到小数报错
+    #[serde(alias = "double")]                // double 作为 float 的别名接受
+    Float,                                    // 浮点数（f64）
+    Bool,                                     // 布尔 true/false
+}
+
+/// 二级键形态：int / string / float（float 仅形式上支持，实际少用）。
+#[derive(Debug, Clone, Deserialize)]          // 可打印、可克隆、可反序列化
+#[serde(rename_all = "lowercase")]            // TOML 里用小写
+pub enum KeyType {                           // 二级键的规范化规则
+    String,                                   // 原样保留
+    Int,                                      // 按整数规范化：去前导零、剥噪声前缀
+    #[serde(alias = "double")]                // double 作为 float 的别名接受
+    Float,                                    // 按浮点数规范化
+}
 
 impl AppConfig {                     // 把“加载 + 校验 + 取值”集中在这个 impl 里
     /// 读取配置，解析相对路径，然后立即做业务校验。
@@ -161,8 +258,89 @@ impl AppConfig {                     // 把“加载 + 校验 + 取值”集中�
                     dir.canonicalize()     // 解析成绝对路径，供运行时做前缀校验
                         .with_context(|| format!("解析下载目录失败: {}", dir.display()))?; // 失败附路径
                 }                          // for 结束
+
+                // 最新文件查询：只有 latest.enabled=true 才校验 time_source。
+                if let Some(latest) = &dl.latest { // 取 latest 配置的只读引用
+                    if latest.enabled && !matches!(latest.time_source.as_str(), "created" | "modified") {
+                        return Err(anyhow!("download.latest.time_source 只能是 created 或 modified")); // 拒绝启动
+                    }                      // if 结束
+                }                          // if let 结束
             }                              // if 结束
         }                                  // if let 结束
+
+        // 报告信息配置：只有 enabled=true 才严格校验，避免老配置升级后启动失败。
+        if let Some(rp) = &self.report {   // 取报告配置的只读引用
+            if rp.enabled {                // 只有启用才校验细节
+                if rp.scan_lines == 0 {    // 0 行等于读不到任何头部
+                    return Err(anyhow!("report.scan_lines 必须大于 0")); // 拒绝启动
+                }
+                if rp.extensions.is_empty() { // 没有扩展名等于接口永远 404
+                    return Err(anyhow!("report.extensions 不能为空")); // 提前暴露错误
+                }
+                for ext in &rp.extensions { // 逐项检查扩展名
+                    if ext.is_empty() || ext.contains('.') { // 要求小写、不带点
+                        return Err(anyhow!("report.extensions 必须是小写且不带点的扩展名: {ext}")); // 报错
+                    }                      // if 结束
+                }                          // for 结束
+                let syn = &rp.syntax;       // 借用分隔符规则
+                if syn.prefixes.is_empty() { // 没有前缀标记会解析失败
+                    return Err(anyhow!("report.syntax.prefixes 不能为空")); // 拒绝启动
+                }
+                if syn.pair_separators.is_empty() { // 没有键值分隔符会解析失败
+                    return Err(anyhow!("report.syntax.pairSeparators 不能为空")); // 拒绝启动
+                }
+                for (name, value) in [      // 逐项检查非空字符串配置
+                    ("fieldSeparator", &syn.field_separator),
+                    ("subMarker", &syn.sub_marker),
+                    ("subItemSeparator", &syn.sub_item_separator),
+                    ("subPairSeparator", &syn.sub_pair_separator),
+                ] {                         // 数组结束
+                    if value.is_empty() {   // 空分隔符会让解析失去意义
+                        return Err(anyhow!("report.syntax.{name} 不能为空")); // 拒绝启动
+                    }                       // if 结束
+                }                           // for 结束
+                if rp.fields.is_empty() {   // 空映射表等于接口永远返回空对象
+                    return Err(anyhow!("report.fields 不能为空")); // 提前暴露错误
+                }
+                for (out_name, field) in &rp.fields { // 逐个校验字段映射
+                    if field.source.trim().is_empty() { // 源键名不能为空
+                        return Err(anyhow!("report.fields.{out_name}.source 不能为空")); // 报错
+                    }                      // if 结束
+                    // keyType 与 children 互斥：数字键不需要映射表，命名键不需要数字规范化。
+                    if field.key_type.is_some() && field.children.is_some() {
+                        return Err(anyhow!(
+                            "report.fields.{out_name} 不能同时配置 keyType 和 children（二者互斥）"
+                        )); // 拒绝启动
+                    }                      // if 结束
+                    // 一级字段或二级字段的默认值：没有 children 时 type 必填。
+                    if field.children.is_none() && field.value_type.is_none() {
+                        return Err(anyhow!("report.fields.{out_name}.type 不能为空（无 children 时必填）")); // 报错
+                    }                      // if 结束
+                    if let Some(children) = &field.children { // 有二级映射
+                        for (src_sub, child) in children {     // 逐个校验子字段
+                            match child {                       // 两种形态分别处理
+                                ChildConfig::Rename(target) => { // 只重命名
+                                    if target.trim().is_empty() { // 输出子键名不能为空
+                                        return Err(anyhow!("report.fields.{out_name}.children.{src_sub} 输出名不能为空")); // 报错
+                                    }                           // if 结束
+                                    if field.value_type.is_none() { // 没有独立 type 时必须有外层默认
+                                        return Err(anyhow!("report.fields.{out_name}.children.{src_sub} 缺少 type：Rename 形态需要外层 type 兜底")); // 报错
+                                    }                           // if 结束
+                                }                               // 分支结束
+                                ChildConfig::Detailed { target, value_type } => { // 带独立配置
+                                    if target.trim().is_empty() { // 输出子键名不能为空
+                                        return Err(anyhow!("report.fields.{out_name}.children.{src_sub}.target 不能为空")); // 报错
+                                    }                           // if 结束
+                                    if value_type.is_none() && field.value_type.is_none() {
+                                        return Err(anyhow!("report.fields.{out_name}.children.{src_sub}.type 不能为空（外层也无默认值）")); // 报错
+                                    }                           // if 结束
+                                }                               // 分支结束
+                            }                                   // match 结束
+                        }                                       // for 结束
+                    }                                           // if let 结束
+                }                                              // for 结束
+            }                                                  // if 结束
+        }                                                      // if let 结束
         Ok(()) // 所有校验通过
     }
 

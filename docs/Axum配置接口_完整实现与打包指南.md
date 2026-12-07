@@ -2,7 +2,9 @@
 
 ## 0. 项目目标与工具链对照
 
-**功能**：Windows / Linux / macOS 上跑一个 HTTP 服务，做两件事：一是通过接口修改指定目录下 txt 文档中 `@字段名` 下面的值，目录路径、文件名、可改字段白名单全部由 `config.toml` 控制，写接口采用**方案 A**（单字段 + 批量 `items` 数组）；二是通过 `GET /download/{name}` 从配置的下载目录中取文件，通过 `POST /api/download/check` 先查询是否存在；两者共用「全名精确」和「末段精确」两级匹配，**不做模糊搜索**。
+**功能**：Windows / Linux / macOS 上跑一个 HTTP 服务，做三件事：一是通过接口修改指定目录下 txt 文档中 `@字段名` 下面的值，目录路径、文件名、可改字段白名单全部由 `config.toml` 控制，写接口采用**方案 A**（单字段 + 批量 `items` 数组）；二是通过 `GET /download/{name}` 从配置的下载目录中取文件，通过 `POST /api/download/check` 先查询是否存在，通过 `GET /api/download/latest` 查询最新生成的文件；三是通过 `GET /get_info/{task_no}` 读取报告头部摘要。下载与报告接口共用「全名精确」和「末段精确」两级匹配，**不做模糊搜索**。
+
+> 第 5 章的逐行代码讲解覆盖基础版本（配置读写、下载、查询）。新增的 latest 与 get_info 两个接口在第 5.6 / 5.7 节单独讲解，配置见第 4 章对应段落。
 
 **项目名**：`config-api`。
 
@@ -99,6 +101,11 @@ cargo add tempfile
 cargo add tokio-util --features io
 cargo add utoipa --features axum_extras
 cargo add utoipa-swagger-ui --features axum,vendored
+
+# 以下三个用于报告头部解析与最新文件查询
+cargo add calamine
+cargo add encoding_rs
+cargo add chrono
 ```
 
 - **axum**：Web 框架，定位类似 FastAPI。本方案只处理 JSON 请求和文件下载，不需要 `multipart` feature（那是上传用的）。
@@ -113,6 +120,9 @@ cargo add utoipa-swagger-ui --features axum,vendored
 - **tokio-util**：提供 `ReaderStream`，把 `tokio::fs::File` 变成异步字节流；只启用 `io` feature，下载大文件时不必一次性读进内存。
 - **utoipa**：从 handler 上的 `#[utoipa::path]` 注解生成 OpenAPI JSON；`axum_extras` 让它忽略 `State`、`Path` 这类 axum 专有提取器。
 - **utoipa-swagger-ui**：把 Swagger UI 页面挂到 axum 路由；`vendored` 把静态资源打进二进制，内网机器访问页面不需要外网 CDN。
+- **calamine**：纯 Rust 读取 xlsx 头部单元格（无需目标机器装 Office）。它声明 `zip = "2"`，但 zip 2.6 改了 `ZipFile` 的泛型参数会编译失败；项目里用 `cargo update -p zip --precise 2.4.2` 锁到了兼容版本。
+- **encoding_rs**：按配置解码 GBK 等非 UTF-8 编码的 txt 报告。本项目样例 txt 是 GBK。
+- **chrono**：把文件创建/修改时间格式化成本地可读字符串 `YYYY-MM-DD HH:MM:SS`。
 
 接口可能由浏览器页面调用，因此默认启用 CORS，但**不允许硬编码 `*` 加凭证**。允许来源写在 `config.toml` 的 `[cors]` 段里，preflight `OPTIONS` 由 `CorsLayer` 自动处理，不需要单独写路由。
 
@@ -154,6 +164,38 @@ case_insensitive = true                     # 统一转小写比较，抹平 Win
 max_file_size = 104857600                   # 单文件大小上限（字节），0 表示不限制
 allow_subdirs = false                       # false 只扫描 root 顶层，true 递归子目录
 follow_symlinks = false                     # false 跳过符号链接 / junction
+
+# 最新文件查询（供 watchdog 轮询判断任务是否完成）
+[download.latest]
+enabled = true
+time_source = "created"                     # created | modified
+
+# 报告头部信息解析
+[report]
+enabled = true
+scan_lines = 7                              # 只读头部前 7 行，不扫全文
+encoding = "gbk"                            # txt 编码；样例是 GBK
+extensions = ["txt", "xlsx"]
+
+[report.syntax]
+prefixes = ["*"]                            # 字段起始标记
+pairSeparators = [":", "："]                # 键值分隔符
+fieldSeparator = "  "                       # 二级项分隔（连续 N 个及以上空格）
+subMarker = "-"                             # 一级/二级分界
+subItemSeparator = " "                      # 二级项内部再切分
+subPairSeparator = ":"                      # 二级键值分隔符
+subKeyStrip = ["-"]                         # 剥噪声前缀，处理 -1:0156
+
+[report.fields]
+lotNo = { source = "Lot No.", type = "string" }
+thickness = { source = "厚度", type = "int" }
+length = { source = "长度", type = "float" }
+typeCounts = { source = "Type 缺陷数量", type = "int", keyType = "int" }
+thresholdTop = { source = "Threshold / 上表面", type = "int", children = {
+    "明缺陷阈值" = { target = "brightThreshold" },
+    "原版阈值" = { target = "originalThreshold" },
+} }
+# 其余字段见项目根目录的 config.toml
 ```
 
 ### 路径规则
@@ -212,6 +254,59 @@ follow_symlinks = false                     # false 跳过符号链接 / junctio
 ```
 
 合法请求一律 200（`exist: false` 不是 404）；`name` 非法或 `type` 不在白名单时返回 400。带 `type` 也可能返回多个文件——比如两个不同前缀的 `.xls`——所以 `count` 和数组始终保留。`files` 按文件名去重，两个 root 下的同名文件只算一个。
+
+### 最新文件查询
+
+`GET /api/download/latest?type=xlsx` 返回当前目录里**最新生成**的一个文件，供 watchdog 轮询判断任务是否完成。`type` 可选，省略时在所有允许的扩展名里找。响应：
+
+```json
+{
+  "ok": true,
+  "file": {
+    "name": "20250824_111959_0824-001.xlsx",
+    "task_no": "0824-001",
+    "created": "2026-11-24 11:54:57",
+    "modified": "2026-11-24 11:44:48",
+    "time_source": "created",
+    "size": 540015,
+    "type": "xlsx"
+  }
+}
+```
+
+- `task_no`：文件名末段去掉扩展名，和下载接口的末段匹配用同一套 `separator` 规则
+- `created` / `modified`：本地时间字符串，供下游比较
+- `time_source`：实际用于排序的时间来源；`created` 读不到时回退到 `modified`，这里会标明
+- 排序用 `SystemTime` 直接比较，时间相同时按文件名降序保证稳定
+
+**watchdog 用法**：定时 GET 这个接口，把 `task_no + created + modified` 与上次结果对比，任一变化就触发下一节点。同一任务重跑时 `task_no` 不变但时间变化，所以三个值一起比较才稳妥。没有可下载文件返回 404。
+
+### 报告头部查询
+
+`GET /get_info/{task_no}?type=txt` 只返回报告头部摘要，不返回缺陷明细行。匹配规则和下载接口一致（全名或末段精确匹配）。响应：
+
+```json
+{
+  "ok": true,
+  "file": "20261106_150917_A03A35D26110605S2.txt",
+  "info": {
+    "lotNo": "A03A35D26110605S2",
+    "thickness": 13,
+    "length": 15515.0,
+    "typeCounts": { "1": 156, "2": 399 },
+    "defectType": { "1": "针孔", "2": "压坑" },
+    "thresholdTop": { "brightThreshold": 20 }
+  }
+}
+```
+
+`info` 的字段完全由 `[report.fields]` 决定，是白名单：未配置的字段不输出。值类型只有 `string` / `int` / `float` / `bool`；`float` 会自动剥掉 `[m]`、`[mm2]` 这类单位。二级字段有三种互斥写法：
+
+1. `keyType = "int"`：二级键是数字（如 `1:针孔 2:压坑`），键原样保留
+2. `children = {...}`：二级键是命名键（如 `明缺陷阈值:20`），映射成输出键
+3. 两者都不写：当作一级单值字段
+
+分隔符、编码、只读行数全部在 `[report]` / `[report.syntax]` 里配置，详见第 4 章配置示例。
 
 ### 文档格式
 
@@ -771,7 +866,7 @@ fn scan_dir(                       // 内部扫描函数
 }                                  // 函数结束
 ```
 
-### 5.5 `src/handler.rs` —— 五个接口
+### 5.5 `src/handler.rs` —— 五个基础接口（另有 5.8 / 5.9 讲解新增的两个）
 
 ```rust
 use axum::body::Body;             // 流式响应体
@@ -1380,6 +1475,34 @@ panic = "abort"     # panic 直接终止，不做栈展开
 ```
 
 如果希望 JSON 请求体解析失败也返回统一 JSON 错误体，需要给 axum 的 `JsonRejection` 写自定义 rejection handler；否则框架默认返回纯文本 400。
+
+---
+
+### 5.8 `src/download.rs` 的最新文件查询
+
+新增接口前先把 `download.rs` 做了一次小重构：**把“枚举文件”和“按 task_no 匹配”解耦**。
+
+- `collect_files(config, type_filter) -> Vec<PathBuf>`：只做目录扫描与安全过滤（扩展名白名单、大小上限、符号链接、子目录、越界检查），返回已排序去重的绝对路径。
+- `find_candidates(config, requested, type_filter)`：改为先调 `collect_files`，再按“全名精确 / 末段精确”匹配，行为与之前完全一致。
+- `find_latest(config, time_source, type_filter) -> Option<LatestFile>`：同样基于 `collect_files`，逐个读 `fs::metadata`，按 `time_source` 选创建时间或创建时间不可用时回退的修改时间排序，取最新一个，并顺便从末段提取 `task_no`。
+
+`LatestFile` 结构体保存 `name` / `task_no` / `created` / `modified` / `time_source` / `size` / `ext`。`created` 和 `modified` 用 `Option<SystemTime>`，因为部分平台不支持创建时间。
+
+这样两个新接口和原有的下载、check 共用同一套安全约束，不会各自实现一遍扫描逻辑。
+
+### 5.9 `src/report.rs` 的报告头部解析
+
+新文件 `report.rs` 负责读取并解析报告头部：
+
+1. **读头部**：txt 用 `BufReader::read_until(b'\n')` 按配置编码读前 `scan_lines` 行（`encoding_rs` 解码，样例是 GBK）；xlsx 用 `calamine` 读第一个工作表第一列的前 `scan_lines` 个单元格。
+2. **切字段**：按 `prefixes`（如 `*`）把一行切成多个字段段；每个字段段先按 `pairSeparators` 切键值，键命中 `[report.fields]` 的 `source` 才算识别。
+3. **切二级**：含 `subMarker`（如 `-`）的字段段，右边部分先按 `fieldSeparator`、再按 `subItemSeparator` 切成二级项，每项按 `subPairSeparator` 切键值；`subKeyStrip` 剥掉 `-1` 这类噪声前缀。
+4. **映射与转型**：按 `FieldConfig` 决定输出名和值类型。二级键用 `keyType`（数字键）或 `children`（命名键映射）处理，二者互斥；`children` 里每项可带独立 `type`，不写则沿用外层。
+5. **白名单**：没配置在 `[report.fields]` 里的字段直接丢弃，空值字段也跳过。
+
+反序列化对应 `config.rs` 里的 `ReportConfig` / `SyntaxConfig` / `FieldConfig` / `ChildConfig` / `ValueType` / `KeyType`。注意 `ChildConfig` 用 `#[serde(untagged)]` 支持“只写重命名字符串”和“带 type 的内联表”两种写法。
+
+handler 侧 `get_latest` 和 `get_info` 都复用 `InfoQuery`（`?type=` 参数）；`get_latest` 用 `chrono::DateTime::<Local>` 把 `SystemTime` 格式化成本地可读字符串。路由注册在 `main.rs`：`/api/download/latest` 需要 `download.enabled` 和 `download.latest.enabled` 同时为真，`/get_info/{task_no}` 只需要 `report.enabled`。
 
 ---
 

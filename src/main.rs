@@ -3,6 +3,7 @@ mod config;   // 配置加载与校验
 mod download; // 文件名校验与候选收集
 mod handler;  // HTTP handler
 mod parser;   // 文档解析与最小改动写入
+mod report;   // 报告头部信息解析
 mod state;    // 共享状态与读写锁
 
 use anyhow::Context; // 给错误附加上下文的 trait
@@ -25,16 +26,20 @@ use utoipa_swagger_ui::SwaggerUi;       // Swagger UI 页面
         handler::update_one,
         handler::batch_update,
         handler::download_file,
-        handler::check_download
+        handler::check_download,
+        handler::get_latest,
+        handler::get_info
     ),
     components(schemas(
         handler::UpdateRequest,
         handler::BatchRequest,
-        handler::CheckRequest
+        handler::CheckRequest,
+        handler::InfoQuery
     )),
     tags(
         (name = "config", description = "配置文件读写接口"),
-        (name = "download", description = "文件下载与存在性查询接口")
+        (name = "download", description = "文件下载与存在性查询接口"),
+        (name = "report", description = "报告头部信息查询接口")
     )
 )]
 struct ApiDoc;
@@ -102,6 +107,15 @@ async fn main() -> anyhow::Result<()> {              // 程序入口；错误由
         .download                                   // Option<DownloadConfig>
         .as_ref()                                   // 借用
         .is_some_and(|d| d.enabled);                // 只有配置且启用才为 true
+    let latest_enabled = config                     // 在 config 被移入 Arc 前取出 latest 开关
+        .download                                   // Option<DownloadConfig>
+        .as_ref()                                   // 借用
+        .and_then(|d| d.latest.as_ref())            // Option<DownloadLatestConfig>
+        .is_some_and(|l| l.enabled);                // 只有配置且启用才为 true
+    let report_enabled = config                     // 在 config 被移入 Arc 前取出报告开关
+        .report                                     // Option<ReportConfig>
+        .as_ref()                                   // 借用
+        .is_some_and(|r| r.enabled);                // 只有配置且启用才为 true
     let state = state::AppState::new(config);       // config 被移入 Arc，之后不能再直接用
 
     let app = Router::new()                         // 构造路由器
@@ -110,9 +124,21 @@ async fn main() -> anyhow::Result<()> {              // 程序入口；错误由
         .route("/api/config/batch-update", post(handler::batch_update)); // POST：批量更新
 
     let app = if download_enabled {                 // 按开关决定是否注册下载相关路由
-        app                                         // 接住基础路由
+        let app = app                               // 接住基础路由
             .route("/download/{name}", get(handler::download_file)) // 单段文件名
-            .route("/api/download/check", post(handler::check_download)) // 存在性查询
+            .route("/api/download/check", post(handler::check_download)); // 存在性查询
+        if latest_enabled {                         // 按 latest 开关决定是否注册最新文件路由
+            app.route("/api/download/latest", get(handler::get_latest)) // 最新文件查询
+        } else {                                    // 未启用
+            app                                     // 保持原路由
+        }                                           // if 结束
+    } else {                                        // 下载未启用
+        app                                         // 保持原路由
+    };                                              // if 结束
+
+    let app = if report_enabled {                   // 按开关决定是否注册报告信息路由
+        app                                         // 接住已有路由
+            .route("/get_info/{task_no}", get(handler::get_info)) // 报告头部查询
     } else {                                        // 未启用
         app                                         // 保持原路由
     };                                              // if 结束
