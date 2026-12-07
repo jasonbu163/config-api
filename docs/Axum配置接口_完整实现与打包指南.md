@@ -1670,7 +1670,7 @@ cargo build --release
 
 ```text
 dist/
-└── config-api-1.0.0-windows-x64/
+└── config-api-1.1.0-windows-x64/
     ├── config-api.exe
     ├── config.toml
     └── README.txt        # 启动命令、端口、配置说明
@@ -1679,14 +1679,14 @@ dist/
 打包成 zip（Windows PowerShell）：
 
 ```powershell
-Compress-Archive -Path dist\config-api-1.0.0-windows-x64\* `
-  -DestinationPath dist\config-api-1.0.0-windows-x64.zip
+Compress-Archive -Path dist\config-api-1.1.0-windows-x64\* `
+  -DestinationPath dist\config-api-1.1.0-windows-x64.zip
 ```
 
 Linux / macOS 用 tar：
 
 ```bash
-tar -czf config-api-1.0.0-linux-x64.tar.gz -C dist config-api-1.0.0-linux-x64
+tar -czf config-api-1.1.0-linux-x64.tar.gz -C dist config-api-1.1.0-linux-x64
 ```
 
 #### 发布前冒烟测试

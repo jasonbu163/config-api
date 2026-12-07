@@ -459,7 +459,7 @@ cargo build --release
 把下面这些打成一个 zip 即可：
 
 ```text
-config-api-1.0.0-windows-x64/
+config-api-1.1.0-windows-x64/
 ├── config-api.exe
 ├── config.toml
 ├── data/SmartViewConfig.txt
