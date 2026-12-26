@@ -148,6 +148,8 @@ allowed_origins = []
 allow_credentials = false
 
 [download]
+text_encoding = "gbk"
+output_encoding = "utf-8-bom"
 enabled = true
 roots = ["./data/downloads"]
 separator = "_"
@@ -205,6 +207,8 @@ thresholdTop = { source = "Threshold / 上表面", type = "int", children = {
 `allowed_fields.fields` 列出允许通过接口修改的字段名。不在列表里的字段一律 400 拒绝。写接口只改 `@字段` 下面那一行的值，注释、空行、行尾风格原样保留。
 
 ### 下载设置
+
+TXT/CSV 下载按 text_encoding 解码，输出带 BOM 的 UTF-8。省略这两个编码配置项时原样下载。每次转换需临时磁盘空间，非法编码返回 HTTP 500。其他文件原样下载。
 
 | 配置项 | 说明 |
 |---|---|

@@ -59,6 +59,8 @@ pub struct CorsConfig {                      // 只放 CORS 必需的两项
 pub struct DownloadConfig {                  // 控制“从哪些目录、按什么规则取文件”
     #[serde(default)]                        // 省略 enabled 时视为 false，避免误开下载
     pub enabled: bool,                       // 总开关；false 时不注册路由
+    pub text_encoding: Option<String>,   // TXT/CSV 源编码，省略两项时透传
+    pub output_encoding: Option<String>, // 仅支持 utf-8-bom
     pub roots: Vec<String>,                  // 允许的目录；相对路径在 load() 里改写
     #[serde(default = "default_separator")]  // 省略 separator 时用 "_"
     pub separator: String,                   // 末段切分符
@@ -239,6 +241,12 @@ impl AppConfig {                     // 把“加载 + 校验 + 取值”集中�
         // 下载配置：只有 enabled=true 才严格要求，避免老配置升级后启动失败。
         if let Some(dl) = &self.download { // 取下载配置的只读引用
             if dl.enabled {                // 只有启用才校验细节
+                match (dl.text_encoding.as_deref(), dl.output_encoding.as_deref()) {
+                    (None, None) => {}
+                    (Some(label), Some("utf-8-bom"))
+                        if encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()).is_some() => {}
+                    _ => return Err(anyhow!("下载转码需同时指定有效的 text_encoding 和 output_encoding = 'utf-8-bom'")),
+                }
                 if dl.roots.is_empty() {   // 没有目录等于接口永远 404
                     return Err(anyhow!("download.roots 不能为空")); // 提前暴露错误
                 }

@@ -20,6 +20,8 @@ allowed_origins = []
 allow_credentials = false
 
 [download]
+text_encoding = "gbk"
+output_encoding = "utf-8-bom"
 enabled = true
 roots = ["./data/downloads"]                # 相对路径基于本 config.toml 解析
 separator = "_"

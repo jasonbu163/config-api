@@ -148,6 +148,8 @@ allowed_origins = []
 allow_credentials = false
 
 [download]
+text_encoding = "gbk"
+output_encoding = "utf-8-bom"
 enabled = true
 roots = ["./data/downloads"]
 separator = "_"
@@ -205,6 +207,8 @@ thresholdTop = { source = "Threshold / 上表面", type = "int", children = {
 `allowed_fields.fields` lists the field names that may be changed through the API. Anything outside the list is rejected with 400. The write API replaces only the value line below each `@field`; comments, blank lines, and line endings are preserved as-is.
 
 ### Download settings
+
+TXT/CSV downloads use the configured source encoding and emit UTF-8 with BOM. Omit both encoding keys for original bytes. Conversion uses temporary disk space per request and fails with HTTP 500 on invalid input. Other files are unchanged.
 
 | Key | Meaning |
 |---|---|

@@ -241,12 +241,31 @@ pub async fn download_file(                             // 下载 handler
                 Ok(f) => f,                             // 打开成功
                 Err(e) => return server_error(&format!("打开下载文件失败: {e}")), // 失败转 500
             };                                          // match 结束
+            let mut mime = mime_for(path);
+            let file = match (mime, dl.text_encoding.as_deref()) {
+                ("text/plain" | "text/csv", Some(label)) => {
+                    mime = if mime == "text/plain" {
+                        "text/plain; charset=utf-8"
+                    } else {
+                        "text/csv; charset=utf-8"
+                    };
+                    let Some(encoding) = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()) else {
+                        return server_error("下载源编码无效");
+                    };
+                    let source = file.into_std().await;
+                    match tokio::task::spawn_blocking(move || convert_text(source, encoding)).await {
+                        Ok(Ok(output)) => File::from_std(output),
+                        Ok(Err(e)) => return server_error(&format!("下载转码失败: {e}")),
+                        Err(_) => return server_error("下载转码任务失败"),
+                    }
+                }
+                _ => file,
+            };
             let body = Body::from_stream(ReaderStream::new(file)); // 流式响应体，不整文件入内存
             let file_name = path                        // 取文件名用于响应头
                 .file_name()                            // Option<&OsStr>
                 .and_then(|s| s.to_str())               // 非 UTF-8 时用兜底名
                 .unwrap_or("download");                 // 兜底
-            let mime = mime_for(path);                  // 按扩展名选 Content-Type
 
             let mut resp = Response::new(body);         // 构造 200 响应
             *resp.status_mut() = StatusCode::OK;        // 显式设置状态码
@@ -556,6 +575,39 @@ pub async fn get_info(                                  // 报告信息 handler
     }                                                   // match 结束
 }                                                       // get_info 结束
 
+/// 先完整校验再返回 200。匿名临时文件在下载结束或中断时自动关闭。
+fn convert_text(mut source: fs::File, encoding: &'static encoding_rs::Encoding) -> std::io::Result<fs::File> {
+    use encoding_rs::DecoderResult;
+    use std::io::{Error, ErrorKind, Read, Seek};
+
+    let mut output = tempfile::tempfile()?;
+    output.write_all(b"\xef\xbb\xbf")?;
+    let mut decoder = encoding.new_decoder_with_bom_removal();
+    let mut input = [0; 8192];
+    let mut utf8 = [0; 16384];
+    loop {
+        let n = source.read(&mut input)?;
+        let mut remaining = &input[..n];
+        loop {
+            let (result, read, written) =
+                decoder.decode_to_utf8_without_replacement(remaining, &mut utf8, n == 0);
+            output.write_all(&utf8[..written])?;
+            remaining = &remaining[read..];
+            match result {
+                DecoderResult::InputEmpty => break,
+                DecoderResult::OutputFull => continue,
+                DecoderResult::Malformed(..) => {
+                    return Err(Error::new(ErrorKind::InvalidData, format!("文件不符合 {} 编码", encoding.name())));
+                }
+            }
+        }
+        if n == 0 {
+            output.rewind()?;
+            return Ok(output);
+        }
+    }
+}
+
 /// 按扩展名给一个尽量准确的 Content-Type。
 fn mime_for(path: &Path) -> &'static str {              // 输入文件路径
     match path.extension()                              // 取扩展名
@@ -564,8 +616,8 @@ fn mime_for(path: &Path) -> &'static str {              // 输入文件路径
         .to_ascii_lowercase()                           // 统一小写
         .as_str()                                       // 借用比较
     {                                                   // match 开始
-        "txt" => "text/plain; charset=utf-8",           // 纯文本
-        "csv" => "text/csv; charset=utf-8",             // CSV
+        "txt" => "text/plain",           // 纯文本
+        "csv" => "text/csv",             // CSV
         "xls" => "application/vnd.ms-excel",            // 老 Excel
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", // 新 Excel
         _ => "application/octet-stream",                // 默认二进制
@@ -618,3 +670,54 @@ fn server_error(msg: &str) -> Response {                // 统一 500 JSON 错�
     )                                                   // 元组结束
         .into_response()                                // 转成 Response
 }                                                       // server_error 结束
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    async fn fetch(name: &str, bytes: &[u8], convert: bool) -> (StatusCode, String, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let settings = if convert {
+            "text_encoding = 'gbk'\noutput_encoding = 'utf-8-bom'"
+        } else {
+            ""
+        };
+        let mut cfg: crate::config::AppConfig = toml::from_str(include_str!("../config.toml")).unwrap();
+        let mut dl: crate::config::DownloadConfig =
+            toml::from_str(&format!("enabled = true\nroots = []\n{settings}")).unwrap();
+        dl.roots.push(dir.path().to_str().unwrap().into());
+        cfg.download = Some(dl);
+        let response = download_file(State(AppState::new(cfg)), AxumPath(name.into())).await;
+        let status = response.status();
+        let mime = response.headers()[CONTENT_TYPE].to_str().unwrap().to_owned();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        (status, mime, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn chinese_downloads() {
+        let original = format!("{}中文,检测结果\r\n", "x".repeat(8191));
+        let (bytes, _, _) = encoding_rs::GBK.encode(&original);
+        for (name, kind) in [("demo.txt", "text/plain"), ("demo.csv", "text/csv")] {
+            let (status, mime, body) = fetch(name, &bytes, true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(mime, format!("{kind}; charset=utf-8"));
+            assert_eq!(body, format!("\u{feff}{original}").as_bytes());
+            let (_, raw_mime, raw) = fetch(name, &bytes, false).await;
+            assert_eq!(raw_mime, kind);
+            assert_eq!(raw, bytes.as_ref());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_text_and_binary() {
+        let bytes = b"PK\x81";
+        assert_eq!(fetch("demo.txt", bytes, true).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+        for name in ["demo.xls", "demo.xlsx"] {
+            assert_eq!(fetch(name, bytes, true).await.2, bytes);
+        }
+    }
+}
