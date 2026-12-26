@@ -463,7 +463,7 @@ The artifact is `target/release/config-api` (Windows: `target\release\config-api
 Zip this folder:
 
 ```text
-config-api-1.1.0-windows-x64/
+config-api-1.1.1-windows-x64/
 ├── config-api.exe
 ├── config.toml
 ├── data/SmartViewConfig.txt
